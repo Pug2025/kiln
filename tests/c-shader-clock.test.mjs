@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { test, assert, near } from './lib.mjs';
 import { EV, PHASE_CODE } from '../src/core/events.js';
 import { createBus, createReader, resetReader, next, emit } from '../src/core/bus.js';
-import { LOOK } from '../src/render/look.js';
+import { LOOK, clearBandGain, clearPassAge } from '../src/render/look.js';
 import { CEILING_ART } from '../src/render/ceiling.js';
 import { FIELD } from '../src/core/constants.js';
 import { headroomKey } from '../src/render/headroom-assets.js';
@@ -43,7 +43,7 @@ function rendererHarness(lifetime = 0) {
   const env = {
     t: lifetime, shaderOrigin: 0, world: null, reader: null, clearHold: 0, breakBoost: 0,
     esc: 0, menuOn: false, menuSkip: 0, menuStride: 3, disposed: false,
-    EV, PHASE_CODE, LOOK, createReader, resetReader, next, HW: FIELD.W / 2, HH: FIELD.H / 2,
+    EV, PHASE_CODE, LOOK, clearBandGain, clearPassAge, createReader, resetReader, next, HW: FIELD.W / 2, HH: FIELD.H / 2,
     bossContactKind: () => '',
     fire, scene, camera: {}, M: {}, canvas: {}, vignette: {}, restCam: {}, headroomKey,
     headroomAssets: { activate: record('headroom.activate'), prefetch: record('headroom.prefetch') },
@@ -55,14 +55,15 @@ function rendererHarness(lifetime = 0) {
     resize() {}, applyMenu() {}, applyQuality() {}, warmUp() {}, startKit() {}, bootJob: null,
     post: { clearBallMasks: record('masks.clear'), render() {} },
     rig: { setWorld: record('rig.world'), intro: record('rig.intro'), shake: record('rig.shake'), update: record('rig.update') },
-    kiln: { setMode() {}, wallHit: record('kiln.wallHit'), update: record('kiln.update'), fireLight: { intensity: 0 } },
+    kiln: { setMode() {}, wallHit: record('kiln.wallHit'), update: record('kiln.update'), fireWall: record('kiln.fireWall'), clearAge: () => -1, clearTopY: 0, lipY: -498, fireLight: { intensity: 0 } },
     bricks: { ...component('bricks'), hit: record('bricks.hit'), broken: record('bricks.broken'), spawned: record('bricks.spawned'), fireWall: record('bricks.fireWall'), coreBlocked: record('bricks.coreBlocked'), clearing: false },
-    actors: { ...component('actors'), perfect: record('actors.perfect'), laserFired: record('actors.laserFired'), catchTick() {} },
+    actors: { ...component('actors'), perfect: record('actors.perfect'), laserFired: record('actors.laserFired'), catchTick() {}, serve: record('actors.serve') },
     pieces: { ...component('pieces'), shieldUsed: record('pieces.shieldUsed') },
     boss: component('boss'), overlays: component('overlays'),
     headroom: { ...component('headroom'), clear: record('headroom.clear'), bossPulse() {} },
     trailFx: { reset: record('trail.reset'), frame: record('trail.frame') },
-    fx: { clear: record('fx.clear'), frame: record('fx.frame'), breakAt: record('fx.breakAt'), burst() {}, blocked() {} },
+    fx: { clear: record('fx.clear'), frame: record('fx.frame'), breakAt: record('fx.breakAt'), burst() {}, blocked() {},
+      aim: record('fx.aim'), serve: record('fx.serve'), lost: record('fx.lost'), wall: record('fx.wall') },
   };
   const api = makeApi(env);
   const w = { bus: createBus(), level: { mode: 'bottom' }, field: {}, econ: { mult: 1 }, fx: { lastLife: false } };
@@ -117,7 +118,8 @@ test('renderer event callbacks, clear delay and camera timestamps retain lifetim
   assert.deepEqual(r.last('rig.intro'), [79940]);
   assert.equal(r.last('kiln.wallHit')[3], at);
   assert.deepEqual(r.last('bricks.fireWall'), [at]);
-  near(r.last('headroom.clear')[0], at + LOOK.CLEAR_SWEEP_S * .6, 1e-10);
+  assert.deepEqual(r.last('kiln.fireWall'), [at]);
+  near(r.last('headroom.clear')[0], at + LOOK.CLEAR_SWEEP_S, 1e-10, 'the headroom takes the front at the crown');
   assert.equal(r.env.t - r.last('actors.laserFired')[0], .125);
 });
 
@@ -187,8 +189,8 @@ test('actual kiln, headroom, fog and Fire ribbon take local sampling time while 
   headroom.setWorld(world); headroom.clear(79999.3);
   headroom.frame(world, 80000, 0, .6, 60);
   assert.equal(headroom.far.material.uniforms.uTime.value, 60);
-  near(headroom.far.material.uniforms.uClear.value, .5, 1e-10);
-  headroom.frame(world, 80000.7, 0, .6, 60.7);
+  near(headroom.far.material.uniforms.uClear.value, .7 / LOOK.CLEAR_HEADROOM_S, 1e-10);
+  headroom.frame(world, 79999.3 + LOOK.CLEAR_HEADROOM_S, 0, .6, 60.7);
   near(headroom.far.material.uniforms.uClear.value, 1);
   headroom.setQuality(true, false); headroom.frame(world, 80001, 0, .6, 61);
   assert.equal(headroom.far.material.uniforms.uTime.value, 0);

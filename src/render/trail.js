@@ -1,18 +1,23 @@
-// Kiln: pooled speed streaks and the Fire-ball trail (OWNER: C). ART 9.3: while Fire is active each ball trails a flame
-// ribbon 54 units long (6 radii), width 18 -> 0, intensity following the speed tier; only its root
-// crosses the bloom threshold. CPU ribbon from each ball's recent path, written in place.
+// Kiln: pooled speed streaks and the Fire-ball trail (OWNER: C). ART 9.3 and 15.3 C17: while Fire is
+// active each ball trails a flame ribbon 120 units long, width 24 -> 0, from the edge of the ball's
+// dark outline, intensity following the speed tier. Calm look (item 19): the root is as bright as
+// the ball and no brighter, the body stays well under it. CPU ribbon from each ball's recent path,
+// written in place.
 
 import * as THREE from 'three';
 import { FIELD, BALL } from '../core/constants.js';
+import { LOOK } from './look.js';
 import { PAL_VEC3 } from './materials.js';
 import { NOISE, withOutput } from './shaders.js';
 
 const HW = FIELD.W / 2;
 const HH = FIELD.H / 2;
-const HIST = 24;
-const SEG = 12;
-const LEN = 54;
-const WIDTH = 18;
+const HIST = 48; // a sample every 3 units: 144 units of path, enough for the root offset plus LEN
+const SEG = 16;
+const LEN = 120;
+const WIDTH = 24;
+/** C17: the ribbon's numbers, for tests. ROOT is where it starts behind the ball's centre. */
+export const FIRE_RIBBON = Object.freeze({ LEN, WIDTH, HIST, SEG, ROOT: LOOK.BALL_HALO / 2 - 2, ROOT_GAIN: 1.0, BODY_GAIN: 0.9 });
 
 export const BALL_STREAK = Object.freeze({ LENGTH: 30, SPEED: 0.04, MAX_LENGTH: 64, WIDTH: 6, OPACITY: 0.20, BOOST: 1.15 });
 
@@ -125,9 +130,9 @@ export function createTrail(scene) {
       void main(){
         float along = vUv.x; float across = abs(vUv.y - 0.5) * 2.0;
         float n = fbm(vec2(along * 4.0 - uTime * 6.0, vUv.y * 3.0 + uTime * 1.3), 3);
-        float body = (1.0 - smoothstep(0.35 + 0.4 * n, 1.0, across)) * (1.0 - along);
-        vec3 col = mix(uHeatHi, uHeatLo, smoothstep(0.05, 0.6, along));
-        col = mix(col, vec3(1.0, 0.97, 0.9) * 2.2, (1.0 - smoothstep(0.0, 0.12, along)) * (1.0 - across));
+        float body = (1.0 - smoothstep(0.35 + 0.4 * n, 1.0, across)) * (1.0 - along) * smoothstep(0.0, 0.04, along + 0.02);
+        vec3 col = mix(uHeatHi, uHeatLo, smoothstep(0.04, 0.55, along)) * ${FIRE_RIBBON.BODY_GAIN.toFixed(2)};
+        col = mix(col, uHeatHi * ${FIRE_RIBBON.ROOT_GAIN.toFixed(2)}, (1.0 - smoothstep(0.0, 0.1, along)) * (1.0 - across));
         float a = body * (0.55 + 0.45 * n) * vGain;
         gl_FragColor = vec4(col * a, a);
       }`),
@@ -151,7 +156,7 @@ export function createTrail(scene) {
       for (let b = 0; b < NB; b++) {
         const ball = world.balls[b];
         const base = b * vPerBall;
-        const live = on && ball && ball.alive && !ball.held && ball.sealed < 0;
+        const live = on && ball && ball.alive && !ball.held && ball.sealed < 0 && world.phase !== 'cleared';
         if (!live) {
           hn[b] = 0;
           for (let v = 0; v < vPerBall; v++) gainArr[base + v] = 0;
@@ -176,27 +181,29 @@ export function createTrail(scene) {
         }
         // walk back along the path for LEN units, writing SEG + 1 cross sections
         const gain = 0.55 + 0.45 * Math.min(1, (ball.tier || 0) / 5);
-        let px = x, py = y, walked = 0, j = 0, dirx = 0, diry = 1;
+        // segStart = path length at the start of segment j, so a section part-way along a segment
+        // never counts that segment twice (the old walk advanced at most one sample per section)
+        let px = x, py = y, walked = 0, segStart = 0, j = 0, dirx = 0, diry = 1;
         for (let sIdx = 0; sIdx <= SEG; sIdx++) {
-          const want = (sIdx / SEG) * LEN;
+          const want = FIRE_RIBBON.ROOT + (sIdx / SEG) * LEN;
           while (walked < want && j < hn[b] - 1) {
             const a = (hHead[b] - j + HIST) % HIST, c = (hHead[b] - j - 1 + HIST) % HIST;
             const ax = j === 0 ? x : hx[k0 + a], ay = j === 0 ? y : hy[k0 + a];
             const sx = hx[k0 + c] - ax, sy = hy[k0 + c] - ay;
             const sl = Math.sqrt(sx * sx + sy * sy); // not Math.hypot (boxed arguments, item 21)
             if (sl < 1e-4) { j++; continue; }
-            if (walked + sl >= want) {
-              const f = (want - walked) / sl;
+            dirx = -sx / sl; diry = -sy / sl;
+            if (segStart + sl >= want) {
+              const f = (want - segStart) / sl;
               px = ax + sx * f;
               py = ay + sy * f;
-              dirx = -sx / sl; diry = -sy / sl;
               walked = want;
               break;
             }
-            walked += sl;
+            segStart += sl;
+            walked = segStart;
             px = hx[k0 + c];
             py = hy[k0 + c];
-            dirx = -sx / sl; diry = -sy / sl;
             j++;
           }
           const w = (WIDTH / 2) * (1 - sIdx / SEG);

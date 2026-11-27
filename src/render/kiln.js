@@ -6,7 +6,7 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { FIELD, RING, HORIZONTAL } from '../core/constants.js';
 import { PAL, PAL_VEC3 } from './materials.js';
-import { LOOK } from './look.js';
+import { LOOK, clearFrontY, clearBandGain, clearCellHeat } from './look.js';
 import { PLAIN_VERT, HAZE_VERT, HAZE_FRAG, BACK_VERT, BACK_FRAG, SHAFT_FRAG, withOutput } from './shaders.js';
 import { CEILING_ART, ceilingLayout, lintelPiece, ceilingContact, isCeilingHit } from './ceiling.js';
 import { protectBed } from './paddle-source.js';
@@ -251,15 +251,51 @@ export function createKiln(scene, M) {
   scene.add(shaft);
 
   // ---- smoked back plate: dims the interior behind the wall so the bricks own the frame ----
-  // opacity .62 over the wall and the paddle, thinning to .34 at the top so the headroom art reads
+  // opacity .62 over the wall and the paddle, thinning to .34 at the top so the headroom art reads.
+  // C13 "fire the wall": the level-clear heat front climbs this plate (uFront = its field y, uFrontA
+  // its strength): a thin heat-high line, CLEAR_LINE scene linear and under the bloom threshold, over
+  // a short amber warmth a third as bright that fades to nothing; it also lights a 1-unit
+  // heat line down the middle of each visible wall's glass as it passes (uWalls: left, right, top).
+  // Seen through the smoked glass, never emissive on the glass itself. Zero strength costs nothing
+  // visible: the same program draws every frame.
   const plateMat = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
-    uniforms: { uBase: { value: PAL_VEC3.base }, uTop: { value: 0.34 }, uLow: { value: 0.62 } },
+    uniforms: {
+      uBase: { value: PAL_VEC3.base }, uTop: { value: 0.34 }, uLow: { value: 0.62 },
+      uHeatLo: { value: PAL_VEC3.heatLo }, uHeatHi: { value: PAL_VEC3.heatHi }, uFront: { value: -1e4 }, uFrontA: { value: 0 },
+      uWalls: { value: new THREE.Vector3(1, 1, 1) }, uTopY: { value: 0 },
+    },
     vertexShader: PLAIN_VERT,
-    fragmentShader: withOutput(`precision highp float; varying vec2 vUv; uniform vec3 uBase; uniform float uTop, uLow;
+    fragmentShader: withOutput(`precision highp float; varying vec2 vUv; uniform vec3 uBase, uHeatLo, uHeatHi, uWalls; uniform float uTop, uLow, uFront, uFrontA, uTopY;
       void main(){ float fy = (1.0 - vUv.y) * ${(FH + 24).toFixed(1)} - 12.0;
-        float a = mix(uLow, uTop, smoothstep(600.0, 120.0, fy)); gl_FragColor = vec4(uBase * a, a); }`),
+        float fx = vUv.x * ${(FW + 24).toFixed(1)} - 12.0;
+        float a = mix(uLow, uTop, smoothstep(600.0, 120.0, fy));
+        vec3 col = uBase * a;
+        if (uFrontA > 0.0) {
+          // the front: a thin, nearly straight heat-high line with only a slow large waver
+          float wav = 5.0 * sin(fx * 0.011 + uFront * 0.004) + 2.0 * sin(fx * 0.027 - uFront * 0.006);
+          float d = fy - (uFront + wav);
+          float lw = ${LOOK.CLEAR_LINE_W.toFixed(1)};
+          float front = exp(-(d * d) / (lw * lw));
+          // below it a soft warmth falling smoothly to nothing (no plateau, no fill)
+          float k = max(d, 0.0) / ${LOOK.CLEAR_TRAIL_TAU.toFixed(1)};
+          float trail = smoothstep(0.0, lw, d) * exp(-k) * ${LOOK.CLEAR_TRAIL.toFixed(3)};
+          // the ends soften over the last 36 units before each wall; the wall lines carry the edge
+          float ends = smoothstep(0.0, 36.0, fx) * (1.0 - smoothstep(${(FW - 36).toFixed(1)}, ${FW.toFixed(1)}, fx));
+          // inside the chamber only: the art above a ceiling lintel takes the headroom wave instead
+          float under = smoothstep(uTopY - 2.0, uTopY + 12.0, fy);
+          float line = exp(-((fy - uFront) * (fy - uFront)) / 3600.0) * step(uTopY, fy);
+          float lx = max(uWalls.x * (1.0 - smoothstep(0.5, 1.0, abs(fx + 6.0))), uWalls.y * (1.0 - smoothstep(0.5, 1.0, abs(fx - ${(FW + 6).toFixed(1)}))));
+          // the crown: the top wall's glass, or just under a ceiling lintel, as the front arrives
+          float crownY = uTopY > 0.0 ? uTopY + 1.5 : -6.0;
+          float span = smoothstep(-2.0, 10.0, fx) * (1.0 - smoothstep(${(FW - 10).toFixed(1)}, ${(FW + 2).toFixed(1)}, fx));
+          float ly = uWalls.z * (1.0 - smoothstep(0.5, 1.0, abs(fy - crownY))) * span * exp(-((uFront - uTopY) * (uFront - uTopY)) / 3600.0);
+          vec3 heat = (uHeatHi * front * ${LOOK.CLEAR_LINE.toFixed(3)} + uHeatLo * trail * ${LOOK.CLEAR_LINE.toFixed(3)}) * ends * under
+            + uHeatLo * max(lx * line, ly) * ${LOOK.CLEAR_WALL_LINE.toFixed(3)};
+          col += heat * uFrontA;
+        }
+        gl_FragColor = vec4(col, a); }`),
     blending: THREE.CustomBlending,
     blendSrc: THREE.OneFactor,
     blendDst: THREE.OneMinusSrcAlphaFactor,
@@ -376,6 +412,9 @@ export function createKiln(scene, M) {
   const sill = new THREE.Mesh(new RoundedBoxGeometry(FW + 40, 22, 28, 2, 3), sillMat);
   sill.position.z = -24;
   const sillEdge = new THREE.Mesh(new THREE.PlaneGeometry(FW + 30, 0.8), new THREE.MeshBasicMaterial({ color: 0x3a3e45 }));
+  // C13: the lip's heat line runs 0 -> CLEAR_LIP_PEAK -> CLEAR_LIP_REST as the front leaves the fire
+  const sillEdgeRest = sillEdge.material.color.clone();
+  let clearT0 = -1;
   sillEdge.position.z = -9.9;
   scene.add(sill, sillEdge);
   const SILL = { bottom: 1022, left: 1084, ring: 1084 };
@@ -394,6 +433,9 @@ export function createKiln(scene, M) {
 
     setMode(mode, field) {
       bedGuard.clear();
+      clearT0 = -1;
+      plateMat.uniforms.uFrontA.value = 0;
+      sillEdge.material.color.copy(sillEdgeRest);
       ceilingLayout(mode, field, ceiling);
       ceilingBar.visible = ceilingGlow.visible = ceiling.active;
       contactT = -1e9;
@@ -435,6 +477,24 @@ export function createKiln(scene, M) {
       trackL.visible = mode === 'left';
       ringLip.visible = mode === 'ring';
       track.visible = mode === 'ring';
+      const crown = ceiling.active && !ceiling.vertical;
+      plateMat.uniforms.uTopY.value = crown ? ceiling.edge : 0;
+      plateMat.uniforms.uWalls.value.set(wallL.visible ? 1 : 0, wallR.visible ? 1 : 0, wallT.visible || crown ? 1 : 0);
+    },
+
+    /** C13: the level clear fires the wall at renderer seconds t (update() runs the front). */
+    fireWall(t) {
+      clearT0 = t;
+    },
+
+    /** C13: field y of the chamber's crown (the top wall, or a ceiling lintel's edge). */
+    get clearTopY() {
+      return plateMat.uniforms.uTopY.value;
+    },
+
+    /** C13: seconds since the wall fired, or -1. */
+    clearAge(t) {
+      return clearT0 >= 0 ? t - clearT0 : -1;
     },
 
     /** A short warm contact spark follows the forged edge, without free particles or bloom. */
@@ -462,6 +522,13 @@ export function createKiln(scene, M) {
     /** fi = the one fire number; glowMul from the wall firing. */
     update(t, fi, glowMul, breakBoost, shaderT = t) {
       updateContact((t - contactT) / CEILING_ART.HIT_S);
+      if (clearT0 >= 0) {
+        const age = t - clearT0;
+        plateMat.uniforms.uFront.value = clearFrontY(age);
+        plateMat.uniforms.uFrontA.value = clearBandGain(age);
+        const lip = clearCellHeat(age / LOOK.CLEAR_CELL_S, LOOK.CLEAR_LIP_PEAK, LOOK.CLEAR_LIP_REST);
+        sillEdge.material.color.copy(PAL.heatLo).multiplyScalar(lip).add(sillEdgeRest);
+      }
       backMat.uniforms.uGlow.value = (0.6 + 0.5 * fi) * glowMul;
       deepLight.intensity = 30000 + 30000 * fi;
       bedMat.opacity = 0.5 + 0.35 * fi;

@@ -48,6 +48,9 @@ import { launchChrome, serveStatic } from './lib/cdp.mjs';
 import { getDevice, emulateDevice } from './lib/devices.mjs';
 import { probeSource, allocSummary } from './lib/probe.mjs';
 
+/** How long a pass waits for the art kit to finish and warm up before it fails. */
+const KIT_TIMEOUT_MS = 30000;
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -236,6 +239,17 @@ async function measure(o, url, levelN, lite, fixtureLoad, log) {
       throw new Error(`the page is on level ${env.level}, not ${levelN}${o.fixture ? ' (the fixture was not registered: with --url the page needs the ?fixture= hook)' : ''}`);
     }
     if (env.lite !== want) throw new Error(`lite should be ${lite} but the save says ${env.lite}`);
+
+    // Players reach a level with the art kit loaded and its shaders warmed (the boss model swaps
+    // in only after that warm-up). Measure that state: wait for the renderer's kitReady before the
+    // throttle and the clock start, so a kit arriving mid-pass is never what a pass measures.
+    const KIT_READY = 'window.__kiln.renderer.stats.kitReady === true';
+    await page.waitFor(KIT_READY, { timeoutMs: KIT_TIMEOUT_MS }).catch(async () => {
+      const has = await page.eval(`'kitReady' in window.__kiln.renderer.stats`).catch(() => false);
+      throw new Error(has
+        ? `the art kit was not ready (renderer.stats.kitReady) within ${KIT_TIMEOUT_MS / 1000} s\n${errors.join('\n')}`
+        : 'renderer.stats.kitReady is missing: this build predates the kit-ready flag, so the gate cannot tell when the art kit is warm');
+    });
 
     if (o.throttle > 1) await page.send('Emulation.setCPUThrottlingRate', { rate: o.throttle });
     const heap = async () => {

@@ -16,6 +16,45 @@ import { createBallStreaks } from './trail.js';
 const HW = FIELD.W / 2;
 const HH = FIELD.H / 2;
 
+// C18 serve, C14 bow-out, C21 ember pop (ART 15.3): scale envelopes, seconds unless named ms.
+export const ACTOR_FX = Object.freeze({
+  SERVE_S: 0.22, BOW_S: 0.35, BOW_RISE: 0.25, BOW_PEAK: 1.08,
+  POP_MS: 180, POP_RISE: 0.45, POP_PEAK: 1.12, GLYPH: 20,
+});
+
+/** C18: the served ball grows 0 -> 1 over SERVE_S (ease-out cubic). age in seconds. */
+export function serveScale(age) {
+  if (!(age >= 0)) return age < 0 ? 0 : 1;
+  const k = age / ACTOR_FX.SERVE_S;
+  if (k >= 1) return 1;
+  return 1 - (1 - k) * (1 - k) * (1 - k);
+}
+
+/**
+ * C14: after the last brick the ball takes a small bow (up to BOW_PEAK in the first BOW_RISE of
+ * the time) and shrinks away, gone at BOW_S. age in seconds since the level cleared; < 0 = whole.
+ */
+export function bowOutScale(age) {
+  if (!(age >= 0)) return 1;
+  const k = age / ACTOR_FX.BOW_S;
+  if (k >= 1) return 0;
+  const r = ACTOR_FX.BOW_RISE;
+  if (k < r) return 1 + (ACTOR_FX.BOW_PEAK - 1) * Math.sin((k / r) * Math.PI / 2);
+  const f = (k - r) / (1 - r);
+  return ACTOR_FX.BOW_PEAK * (1 - f * f);
+}
+
+/** C21: a new ember pops 0 -> POP_PEAK -> 1 over POP_MS. ageMs in sim milliseconds. */
+export function emberPopScale(ageMs) {
+  if (!(ageMs >= 0)) return ageMs < 0 ? 0 : 1;
+  const k = ageMs / ACTOR_FX.POP_MS;
+  if (k >= 1) return 1;
+  const r = ACTOR_FX.POP_RISE;
+  if (k < r) { const u = k / r; return ACTOR_FX.POP_PEAK * (1 - (1 - u) * (1 - u)); }
+  const u = (k - r) / (1 - r);
+  return ACTOR_FX.POP_PEAK + (1 - ACTOR_FX.POP_PEAK) * (u * u * (3 - 2 * u));
+}
+
 // ---------------------------------------------------------------- bending (ring-mode paddle)
 /**
  * Patch a material so a box laid along x (x in -0.5..0.5) bends onto an arc of radius uR and
@@ -333,6 +372,8 @@ export function createActors(scene, M) {
   });
 
   const padState = { flareT: -1e9, laserT: -1e9, tick: 0 };
+  const serveT = new Float64Array(BALL.MAX).fill(-1e9); // renderer seconds of each ball's serve
+  let clearedT = -1; // renderer seconds the level cleared (the ball's bow-out), -1 in play
 
   // ---------------------------------------------------------------- ember pickups
   const emberGeo = new THREE.DodecahedronGeometry(3.6, 0);
@@ -365,7 +406,7 @@ export function createActors(scene, M) {
   const megaState = createCoreState(DROPS.MAX_LIVE).setUsage(THREE.DynamicDrawUsage);
   megaGeo.setAttribute('aCoreState', megaState);
   const dropMega = new THREE.InstancedMesh(megaGeo, M.core, DROPS.MAX_LIVE);
-  const glyphGeo = new THREE.PlaneGeometry(17, 17);
+  const glyphGeo = new THREE.PlaneGeometry(ACTOR_FX.GLYPH, ACTOR_FX.GLYPH); // C24: 17 -> 20
   const aKind = new THREE.InstancedBufferAttribute(new Float32Array(DROPS.MAX_LIVE), 1);
   const aTint = new THREE.InstancedBufferAttribute(new Float32Array(DROPS.MAX_LIVE * 3), 3);
   aKind.setUsage(THREE.DynamicDrawUsage);
@@ -497,18 +538,22 @@ export function createActors(scene, M) {
   function setBalls(world, alpha, t) {
     let n = 0;
     let lit = -1;
+    if (world.phase === 'cleared') { if (clearedT < 0) clearedT = t; } else clearedT = -1;
+    const bow = clearedT < 0 ? 1 : bowOutScale(t - clearedT);
     for (let i = 0; i < world.balls.length; i++) {
       const b = world.balls[i];
-      if (!b.alive) continue;
+      if (!b.alive || bow <= 0) continue;
       const x = b.held ? b.x : lerp(b.px, b.x, alpha);
       const y = b.held ? b.y : lerp(b.py, b.y, alpha);
       const sealed = b.sealed >= 0;
-      const s = (b.r / BALL.R) * (sealed ? 0.5 : 1);
+      const grow = (i < BALL.MAX ? serveScale(t - serveT[i]) : 1) * bow;
+      if (grow <= 0.001) continue;
+      const s = (b.r / BALL.R) * (sealed ? 0.5 : 1) * grow;
       pos.set(x - HW, HH - y, 0);
       scl.set(s, s, s);
       m4.compose(pos, qId, scl);
       balls.setMatrixAt(n, m4);
-      const hs = sealed ? 0 : LOOK.BALL_HALO * (b.r / BALL.R);
+      const hs = sealed ? 0 : LOOK.BALL_HALO * (b.r / BALL.R) * grow;
       scl.set(hs, hs, 1);
       m4.compose(pos, qId, scl);
       halos.setMatrixAt(n, m4);
@@ -527,6 +572,7 @@ export function createActors(scene, M) {
 
   function setEmbers(world, alpha) {
     const E = world.embers;
+    const now = world.time;
     let n = 0;
     for (let i = 0; i < E.count; i++) {
       if (!E.alive[i]) continue;
@@ -534,7 +580,7 @@ export function createActors(scene, M) {
       const y = HH - lerp(E.py[i], E.y[i], alpha);
       quat.setFromAxisAngle(zAxis, (E.bornMs[i] * 0.01 + i) % 6.283);
       pos.set(x, y, 0);
-      const size = world.readability?.small ? world.readability.emberR / 3.6 : 1;
+      const size = (world.readability?.small ? world.readability.emberR / 3.6 : 1) * emberPopScale(now - E.bornMs[i]);
       scl.set(size, size, size);
       m4.compose(pos, quat, scl);
       embers.setMatrixAt(n, m4);
@@ -585,7 +631,8 @@ export function createActors(scene, M) {
         m4.compose(pos, qId, scl); phoneDropBack.setMatrixAt(n, m4);
       }
       pos.z = small ? 7.4 : 4.6;
-      const glyphSize = small ? DETAIL.DROP_GLYPH_PX * (128 / 116) / scale / 17 : 1;
+      // phones keep their measured on-screen glyph size whatever the desktop quad is
+      const glyphSize = small ? DETAIL.DROP_GLYPH_PX * (128 / 116) / scale / ACTOR_FX.GLYPH : 1;
       scl.set(glyphSize, glyphSize, 1);
       m4.compose(pos, qId, scl);
       dropGlyphs.setMatrixAt(n, m4);
@@ -611,8 +658,11 @@ export function createActors(scene, M) {
   return {
     root, pad, ballLight, padState, glyphMat,
 
-    setWorld(world) {
+    /** t (renderer seconds): a new world's first ball forms on the paddle, as a serve does. */
+    setWorld(world, t) {
       mode = world.level.mode;
+      serveT.fill(Number.isFinite(t) ? t : -1e9);
+      clearedT = -1;
       const titanium = mode === 'bottom' ? bottomTitanium : padTitanium;
       blade.material = titanium;
       for (const m of laserMounts) m.collar.material = titanium;
@@ -627,6 +677,11 @@ export function createActors(scene, M) {
 
     perfect(t) {
       padState.flareT = t;
+    },
+
+    /** C18: ball i was served at renderer time t; it scales in from nothing. */
+    serve(i, t) {
+      if (i >= 0 && i < BALL.MAX) serveT[i] = t;
     },
 
     /** Only an actual emitted volley flashes the two real muzzles. */
@@ -698,7 +753,8 @@ export function createActors(scene, M) {
     frame(world, alpha, t, fire, dt) {
       setPaddle(world, t, fire, dt);
       setBalls(world, alpha, t);
-      ballStreaks.frame(world, alpha);
+      if (clearedT < 0) ballStreaks.frame(world, alpha);
+      else ballStreaks.reset(); // the bowing ball leaves no streak
       setEmbers(world, alpha);
       setDrops(world, alpha);
     },

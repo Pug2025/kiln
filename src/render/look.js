@@ -88,10 +88,21 @@ export const LOOK = Object.freeze({
   OMEGA_BY_MULT: { 1: 1.25, 2: 1.5, 3: 1.75, 5: 2.0 },
   FIRE_EASE_S: 0.6,
   FIRE_INTRO_S: 1.2,
-  FLARE_PADDLE: 0.6,
-  FLARE_PERFECT: 0.8,
+  // C10 (ART 15.3): small contact flares so the flame never washes out the paddle; the deep plane
+  // rises with the multiplier; a combo step stokes the fire; a lost ball chokes it
+  FLARE_PADDLE: 0.15,
+  FLARE_PERFECT: 0.25,
   FLARE_LOST: 1.0,
   FLARE_HALF_S: 0.25,
+  DEEP_LIFT_BY_MULT: { 1: 0, 2: 0.15, 3: 0.3, 5: 0.45 },
+  STOKE: 0.5,
+  STOKE_S: 0.4,
+  STOKE_ATTACK_S: 0.08,
+  CHOKE_FLARE_S: 0.12, // the lost-ball flare lasts this long, then cuts quickly
+  CHOKE_CUT_HALF_S: 0.04,
+  CHOKE_BASE: 0.3,
+  CHOKE_HOLD_S: 0.9,
+  CHOKE_BACK_S: 0.6,
   FIRE_LIGHT_BASE: 70000,
   FIRE_LIGHT_GAIN: 80000,
   FIRE_LIGHT_BREAK: 60000,
@@ -127,6 +138,23 @@ export const LOOK = Object.freeze({
   CLEAR_PEAK: 1.4,
   CLEAR_REST: 0.2,
   CLEAR_HOLD_S: 1.2,
+  // C13 (ART 15.3) "fire the wall": one heat front climbs the chamber from the kiln mouth (field y
+  // 1080) to the crown (0) in CLEAR_SWEEP_S, a thin line on the smoked plate under the bloom
+  // threshold; the walls take a 1-unit heat line as it passes; the lip line runs 0 -> 1.4 -> .2
+  CLEAR_FROM_Y: 1080,
+  CLEAR_LINE: 0.45, // the front's heat-high line, scene linear (luminance about .33: under bloom, under the ball)
+  CLEAR_LINE_W: 3, // field units, gaussian: about 5 across at half height, 8 to 10 visible
+  CLEAR_TRAIL: 0.33, // the warmth just behind the line, as a share of the line
+  CLEAR_TRAIL_TAU: 32, // field units: the trail is under 2% by 130 (12% of the field)
+  CLEAR_WALL_LINE: 0.5,
+  CLEAR_LIP_PEAK: 1.4,
+  CLEAR_LIP_REST: 0.2,
+  CLEAR_HEADROOM_S: 0.9, // the wave continues up the headroom art once the front reaches the crown
+  CLEAR_FLARE: 0.35, // the fire's release as the front leaves it (ART 9.4 had 1.0 held 1.2 s)
+  CLEAR_FLARE_HOLD_S: 0,
+  CLEAR_GLOW: 0.25, // back-wall glow x(1 + this) and fire light + FIRE_LIGHT_BREAK, on the band envelope
+  CLEAR_SPARKS: 40,
+  CLEAR_SPARKS_LITE: 20,
 
   // last life (ART 10)
   VIGNETTE: 0.14,
@@ -140,3 +168,57 @@ export const LOOK = Object.freeze({
   MENU_DIM: 0.35,
   // (the frame budget and the quality ladder live in pace.js PACE)
 });
+
+// Timing envelopes shared by fire.js, kiln.js and bricks.js (plain numbers in, numbers out).
+
+/** C13: field y of the heat front `age` seconds after the wall fires (1080 at 0, 0 at the crown). */
+export function clearFrontY(age) {
+  const k = age <= 0 ? 0 : age >= LOOK.CLEAR_SWEEP_S ? 1 : age / LOOK.CLEAR_SWEEP_S;
+  return LOOK.CLEAR_FROM_Y * (1 - k);
+}
+
+/** C13: seconds after the wall fires at which the front passes field y. */
+export function clearPassAge(y) {
+  const k = (LOOK.CLEAR_FROM_Y - y) / LOOK.CLEAR_FROM_Y;
+  return LOOK.CLEAR_SWEEP_S * (k < 0 ? 0 : k > 1 ? 1 : k);
+}
+
+/** C13: the front band's strength (0..1) over its climb: in over 0.08 s, out over the last 0.12 s. */
+export function clearBandGain(age) {
+  if (age < 0 || age > LOOK.CLEAR_SWEEP_S + 0.12) return 0;
+  const a = Math.min(1, age / 0.08);
+  const b = age <= LOOK.CLEAR_SWEEP_S - 0.12 ? 1 : Math.max(0, 1 - (age - (LOOK.CLEAR_SWEEP_S - 0.12)) / 0.24);
+  return a * b;
+}
+
+/** ART 9.4: one cell (or the lip line) as the front passes, k = seconds since / CLEAR_CELL_S. */
+export function clearCellHeat(k, peak = LOOK.CLEAR_PEAK, rest = LOOK.CLEAR_REST) {
+  if (k < 0) return 0;
+  if (k < 0.3) return peak * (k / 0.3);
+  if (k < 1) return peak + (rest - peak) * ((k - 0.3) / 0.7);
+  return rest;
+}
+
+/** C10: the combo-step stoke `age` seconds after the step (0 outside 0..STOKE_S). */
+export function stokeAt(age) {
+  if (age < 0 || age >= LOOK.STOKE_S) return 0;
+  if (age < LOOK.STOKE_ATTACK_S) {
+    const x = age / LOOK.STOKE_ATTACK_S;
+    return LOOK.STOKE * x * x * (3 - 2 * x);
+  }
+  const x = 1 - (age - LOOK.STOKE_ATTACK_S) / (LOOK.STOKE_S - LOOK.STOKE_ATTACK_S);
+  return LOOK.STOKE * x * x;
+}
+
+/**
+ * C10: how far a lost ball has choked the fire `age` seconds after the loss, 0..1 (1 = base held at
+ * CHOKE_BASE). 0 while the 0.12 s flare burns, in over 0.1 s, held 0.9 s, back over 0.6 s.
+ */
+export function chokeAt(age) {
+  const f = LOOK.CHOKE_FLARE_S, h = f + LOOK.CHOKE_HOLD_S, e = h + LOOK.CHOKE_BACK_S;
+  if (age < f || age >= e) return 0;
+  const ss = (x) => x * x * (3 - 2 * x);
+  if (age < f + 0.1) return ss((age - f) / 0.1);
+  if (age < h) return 1;
+  return 1 - ss((age - h) / LOOK.CHOKE_BACK_S);
+}

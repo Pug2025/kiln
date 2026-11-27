@@ -1,8 +1,11 @@
 // Kiln: the fire at the kiln mouth and the decorative sparks rising from it (OWNER: C). ART 9.1.
 //
-// One fire number drives everything warm: fire = base(combo multiplier) * breath + flare * 0.9.
+// One fire number drives everything warm: fire = base(combo multiplier) * breath + (flare + stoke) * 0.9.
 //   base 0.55 / 0.70 / 0.85 / 1.00 and breathing rate 1.25 / 1.50 / 1.75 / 2.00 rad/s at x1/x2/x3/x5,
-//   eased over 0.6 s; flares: paddle hit 0.6, perfect hit 0.8, ball lost 1.0, halving every 0.25 s.
+//   eased over 0.6 s; flares (C10): paddle hit 0.15, perfect hit 0.25, halving every 0.25 s.
+// C10, the fire answers the player: the deep plane's flames rise 0 / .15 / .30 / .45 band heights by
+//   multiplier; a combo step stokes the fire (+0.5, gone in 0.4 s); the last ball lost flares 1.0 for
+//   0.12 s, then chokes the fire to base 0.30 for 0.9 s and lets it back over 0.6 s (look.js chokeAt).
 // The fire light, haze warmth, back-wall glow and paddle heat line all read `value`.
 //
 // The kiln mouth stays at the bottom of the screen in every field mode (C call: the fire belongs to
@@ -10,7 +13,7 @@
 
 import * as THREE from 'three';
 import { FIELD } from '../core/constants.js';
-import { LOOK } from './look.js';
+import { LOOK, stokeAt, chokeAt } from './look.js';
 import { FIT } from './fit.js';
 import { PAL_VEC3 } from './materials.js';
 import { FIRE_VERT, FIRE_FRAG, SPARK_VERT, SPARK_FRAG } from './shaders.js';
@@ -140,6 +143,12 @@ export function createFire(scene) {
     reduceMotion: false,
     combo: 0,      // 0 at x1 .. 1 at x5 (eased with base)
     flow: 0,       // integrated noise scroll (faster at high combo)
+    lift: 0,       // C10: the deep plane's extra flame height, eased toward liftTarget with base
+    liftTarget: 0,
+    stokeAge: -1,  // seconds since the last combo step (-1 none)
+    stoke: 0,
+    chokeAge: -1,  // seconds since the last ball was lost (-1 none)
+    choke: 0,      // 0..1, how far the base is held at CHOKE_BASE
   };
 
   return {
@@ -162,6 +171,20 @@ export function createFire(scene) {
       const m = mult >= 5 ? 5 : mult >= 3 ? 3 : mult >= 2 ? 2 : 1;
       st.target = LOOK.FIRE_BY_MULT[m];
       st.targetOmega = LOOK.OMEGA_BY_MULT[m];
+      st.liftTarget = LOOK.DEEP_LIFT_BY_MULT[m];
+    },
+
+    /** C10: a combo step (COMBO_STEP) stokes the fire. */
+    stoke() {
+      st.stokeAge = 0;
+    },
+
+    /** C10: the last ball is lost (OUT_OF_BALLS): a 0.12 s flare that may climb, then the choke. */
+    lost() {
+      if (LOOK.FLARE_LOST > st.flare) st.flare = LOOK.FLARE_LOST;
+      if (LOOK.FLARE_LOST > st.climb) st.climb = LOOK.FLARE_LOST;
+      st.hold = 0;
+      st.chokeAge = 0;
     },
 
     /** @param {boolean} [climb] a ball-drop (or wall-firing) flare may climb above the lip */
@@ -206,20 +229,41 @@ export function createFire(scene) {
       const k = Math.min(1, dt / LOOK.FIRE_EASE_S * 3); // reaches ~95% of a step in 0.6 s
       st.base += (st.target - st.base) * k;
       st.omega += (st.targetOmega - st.omega) * k;
+      st.lift += (st.liftTarget - st.lift) * k;
       st.phase = (st.phase + st.omega * dt) % (Math.PI * 2);
-      if (st.hold > 0) st.hold -= dt;
-      else {
-        st.flare *= Math.pow(0.5, dt / LOOK.FLARE_HALF_S);
-        st.climb *= Math.pow(0.5, dt / LOOK.FLARE_HALF_S);
+      // C10 lost ball: the flare burns CHOKE_FLARE_S, then cuts quickly while the choke holds the base
+      let half = LOOK.FLARE_HALF_S;
+      if (st.chokeAge >= 0) {
+        st.chokeAge += dt;
+        st.choke = chokeAt(st.chokeAge);
+        if (st.chokeAge < LOOK.CHOKE_FLARE_S) half = 0;
+        else half = LOOK.CHOKE_CUT_HALF_S;
+        if (st.chokeAge >= LOOK.CHOKE_FLARE_S + LOOK.CHOKE_HOLD_S + LOOK.CHOKE_BACK_S) { st.chokeAge = -1; st.choke = 0; }
       }
+      if (st.hold > 0) st.hold -= dt;
+      else if (half > 0) {
+        const decay = Math.pow(0.5, dt / half);
+        st.flare *= decay;
+        st.climb *= decay;
+      }
+      if (st.stokeAge >= 0) {
+        st.stokeAge += dt;
+        st.stoke = stokeAt(st.stokeAge);
+        if (st.stokeAge >= LOOK.STOKE_S) { st.stokeAge = -1; st.stoke = 0; }
+      }
+      const base = st.base + (LOOK.CHOKE_BASE - st.base) * st.choke;
+      const lift = st.lift * (1 - st.choke);
       const breath = 0.86 + 0.14 * Math.sin(st.phase) + 0.05 * Math.sin(t * 3.7);
-      st.value = (st.base * breath + st.flare * 0.9) * st.intro;
+      const flare = st.flare + st.stoke;
+      st.value = (base * breath + flare * 0.9) * st.intro;
       // what the combo changes on screen (C call): flame height in the band, flicker rate, core heat
       const c = Math.max(0, Math.min(1, (st.base - LOOK.FIRE_BY_MULT[1]) / (LOOK.FIRE_BY_MULT[5] - LOOK.FIRE_BY_MULT[1])));
       st.combo = c;
-      st.flow += dt * (1 + 0.9 * c + 0.6 * st.flare);
-      const tip = (TIP_X1 + (TIP_X5 - TIP_X1) * c) * (0.93 + 0.07 * Math.sin(st.phase)) + 0.25 * st.flare + 1.2 * st.climb;
-      const hot = Math.min(1, c + 0.5 * st.flare);
+      st.flow += dt * (1 + 0.9 * c + 0.6 * flare);
+      // a choked fire sinks to about two thirds of its x1 height and loses its hot core
+      const tip = (TIP_X1 + (TIP_X5 - TIP_X1) * c) * (0.93 + 0.07 * Math.sin(st.phase)) * (1 - 0.35 * st.choke)
+        + 0.25 * flare + 1.2 * st.climb;
+      const hot = Math.min(1, c * (1 - st.choke) + 0.5 * flare);
       main.uniforms.uTime.value = t;
       main.uniforms.uIntensity.value = st.value;
       main.uniforms.uTip.value = tip * st.intro;
@@ -227,7 +271,7 @@ export function createFire(scene) {
       main.uniforms.uHot.value = hot;
       backM.uniforms.uTime.value = t * 0.8 + 3;
       backM.uniforms.uIntensity.value = st.value * 0.85;
-      backM.uniforms.uTip.value = tip * 0.9 * st.intro;
+      backM.uniforms.uTip.value = (tip * 0.9 + lift) * st.intro;
       backM.uniforms.uFlow.value = st.flow * 0.8 + 3;
       backM.uniforms.uHot.value = hot * 0.5;
       sparkMat.uniforms.uTime.value = t;
@@ -245,8 +289,11 @@ export function createFire(scene) {
       st.flare = 0;
       st.climb = 0;
       st.hold = 0;
+      st.stokeAge = -1; st.stoke = 0;
+      st.chokeAge = -1; st.choke = 0;
       st.target = LOOK.FIRE_BY_MULT[1];
       st.targetOmega = LOOK.OMEGA_BY_MULT[1];
+      st.liftTarget = LOOK.DEEP_LIFT_BY_MULT[1];
     },
   };
 }

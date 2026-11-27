@@ -191,6 +191,10 @@ function glowCanvas() {
 }
 
 // ---------------------------------------------------------------- glass (Fresnel, premultiplied)
+/** ART 15 C7 caps on a glint's specular peak (linear): glass, and the arena walls. */
+export const GLASS_SPEC_MAX = 0.8;
+export const WALL_GLASS_SPEC_MAX = 0.6;
+
 /**
  * Smoked glass: MeshPhysicalMaterial whose alpha follows Fresnel (aMin face-on, aMax at grazing),
  * premultiplied blend so the core shows through the middle and the edges go dark and reflective.
@@ -211,11 +215,15 @@ export function glassMaterial(opts = {}) {
     blendDst: THREE.OneMinusSrcAlphaFactor,
     depthWrite: true,
   });
-  const u = { uAlphaMin: { value: opts.aMin ?? 0.4 }, uAlphaMax: { value: opts.aMax ?? 0.92 }, uFade: { value: 1 } };
+  // ART 15 C7: a glint's specular peak is capped (glass .8, the walls .6) so bloom never smears
+  // it white. The cap scales the whole colour, keeping its hue and shape; a uniform, so every
+  // glass shares the one 'kiln-glass' program and warm-up is unchanged.
+  const u = { uAlphaMin: { value: opts.aMin ?? 0.4 }, uAlphaMax: { value: opts.aMax ?? 0.92 }, uFade: { value: 1 },
+    uSpecMax: { value: opts.specMax ?? GLASS_SPEC_MAX } };
   m.onBeforeCompile = (sh) => {
     Object.assign(sh.uniforms, u);
     sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform float uAlphaMin, uAlphaMax, uFade;')
+      .replace('#include <common>', '#include <common>\nuniform float uAlphaMin, uAlphaMax, uFade, uSpecMax;')
       .replace('#include <opaque_fragment>', `
         float fres = pow(1.0 - saturate(dot(normalize(vViewPosition), normal)), 3.0);
         float a = mix(uAlphaMin, uAlphaMax, fres) * uFade;
@@ -223,6 +231,7 @@ export function glassMaterial(opts = {}) {
         #ifdef USE_CLEARCOAT
           spec = spec * (1.0 - material.clearcoat * Fcc) + (clearcoatSpecularDirect + clearcoatSpecularIndirect) * material.clearcoat;
         #endif
+        spec *= min(1.0, uSpecMax / max(max(spec.r, max(spec.g, spec.b)), 1e-4));
         vec3 diff = totalDiffuse + totalEmissiveRadiance;
         gl_FragColor = vec4(spec * uFade + diff * a, a);`);
   };
@@ -371,7 +380,7 @@ export function createMaterials(gl) {
   const M = {
     tex,
     shell: glassMaterial(),
-    wallGlass: glassMaterial({ aMin: 0.28, aMax: 0.9, color: 0x0e1014 }),
+    wallGlass: glassMaterial({ aMin: 0.28, aMax: 0.9, color: 0x0e1014, specMax: WALL_GLASS_SPEC_MAX }),
     cavityGlass: glassMaterial({ aMin: 0.16, aMax: 0.85, color: 0x1a1e24, env: 1.8 }),
     paddleGlass: glassMaterial({ aMin: 0.3, aMax: 0.9, color: 0x1a1e26, env: 2.6 }),
     core: coreMaterial(tex),

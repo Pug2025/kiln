@@ -113,6 +113,7 @@ test('actual renderer quality application routes reduced motion to fire without 
     rig: { st: {} }, kiln: { setLite: record('kiln') },
     post: { setMsaaOff: record('msaa'), setBloom: record('bloom') },
     headroom: { setQuality: record('headroom') }, resize: record('resize'), applyMenu: record('menu'),
+    fx: { setLite: record('fx') },
   };
   const apply = makeApply(env);
   fire.reset(true); advance(fire, 3);

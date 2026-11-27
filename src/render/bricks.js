@@ -19,7 +19,7 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { FIELD, POOL, BRICK, BF, GRID } from '../core/constants.js';
-import { LOOK } from './look.js';
+import { LOOK, clearCellHeat, clearPassAge } from './look.js';
 import { createMarks } from './marks.js';
 import { createCoreDamage, BLOCK_FLASH_S } from './core-damage.js';
 import { isBossCore, coreProtected, blockDullsCore, CORE_COOL_HEAT } from './boss-feedback.js';
@@ -318,14 +318,12 @@ export function createBricks(scene, M) {
     return h;
   }
 
-  /** ART 9.4: a heat front from the kiln mouth to the top in 0.7 s; each cell 0 -> 1.4 -> 0.2. */
+  /**
+   * ART 9.4 / C13: the heat front from the kiln mouth to the top in 0.7 s (the same front the smoked
+   * plate draws, look.js clearFrontY); each cell 0 -> 1.4 -> 0.2 as it passes.
+   */
   function sweepHeat(y, t) {
-    const pass = clearT0 + LOOK.CLEAR_SWEEP_S * (FIELD.H - y) / FIELD.H;
-    const k = (t - pass) / LOOK.CLEAR_CELL_S;
-    if (k < 0) return 0;
-    if (k < 0.3) return LOOK.CLEAR_PEAK * (k / 0.3);
-    if (k < 1) return LOOK.CLEAR_PEAK + (LOOK.CLEAR_REST - LOOK.CLEAR_PEAK) * ((k - 0.3) / 0.7);
-    return LOOK.CLEAR_REST;
+    return clearCellHeat((t - clearT0 - clearPassAge(y)) / LOOK.CLEAR_CELL_S);
   }
 
   return {

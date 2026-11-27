@@ -152,6 +152,10 @@ export function createBoss(scene, M) {
 
   const placeholders = { stoker, crucible, core: coreBoss };
   const models = {};
+  // Arrived scenes wait here, in the scene but hidden, until the kit's shader warm-up has built
+  // their programs (the 'outer' trim among them); commitModels() then lets pick() show them.
+  // Shown on arrival, the first draw compiled them in a live frame (L20 hitch, 131 ms).
+  const pending = {};
   for (const k in placeholders) {
     placeholders[k].visible = false;
     root.add(placeholders[k]);
@@ -170,8 +174,9 @@ export function createBoss(scene, M) {
   root.add(emberWarm);
 
   /**
-   * Swap a loaded glTF scene in for a boss id: materials replaced by name, and the `part-<name>`
+   * Stage a loaded glTF scene for a boss id: materials replaced by name, and the `part-<name>`
    * nodes kept for the per-node drive (never turn the whole scene: cradle and frame are static).
+   * It stays hidden, the placeholder on screen, until commitModels() after the warm-up.
    */
   function setModel(bossId, gltfScene) {
     const parts = {};
@@ -195,8 +200,18 @@ export function createBoss(scene, M) {
     gltfScene.userData.parts = parts;
     gltfScene.visible = false;
     root.add(gltfScene);
-    models[bossId] = gltfScene;
-    if (bossId === id) pick();
+    pending[bossId] = gltfScene;
+  }
+
+  /** After a warm-up that covered every staged scene: swap them in (placeholders stay for misses). */
+  function commitModels() {
+    let swapped = false;
+    for (const k in pending) {
+      models[k] = pending[k];
+      delete pending[k];
+      if (k === id) swapped = true;
+    }
+    if (swapped) pick();
   }
 
   function pick() {
@@ -221,6 +236,7 @@ export function createBoss(scene, M) {
 
   return {
     setModel,
+    commitModels,
     refreshMaps() {
       // Model and texture loads finish in either order. Keep the trimmed twins on the final
       // obsidian/brushed maps before the kit's shader warm-up, with no per-frame polling.

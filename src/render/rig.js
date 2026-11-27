@@ -12,6 +12,31 @@ import { ceilingLayout } from './ceiling.js';
 
 const easeOut = (k) => 1 - Math.pow(1 - k, 3);
 
+/** C14 (ART 15.3): the last-brick zoom reaches its peak within IN_S and eases back over OUT_S. */
+export const BEAT_ZOOM = Object.freeze({ IN_S: 0.1, OUT_S: 0.45 });
+
+/**
+ * One real-time step of the last-brick zoom. st holds zoom (the drawn value), zk (0..1 along the
+ * current leg), zFrom (where the leg started), zPeak and zIn (whether the leg goes in). target is
+ * fx.zoom (1 = none). In: ease-out cubic from the current zoom to the peak over IN_S. Out: smooth
+ * ease-in-out from wherever the zoom is back to 1 over OUT_S. Real seconds, never the slowed clock.
+ */
+export function stepBeatZoom(st, target, dt) {
+  const zin = target > 1;
+  if (zin !== st.zIn) {
+    st.zIn = zin;
+    st.zFrom = st.zoom;
+    st.zk = 0;
+  }
+  if (zin) st.zPeak = target;
+  st.zk = Math.min(1, st.zk + dt / (zin ? BEAT_ZOOM.IN_S : BEAT_ZOOM.OUT_S));
+  const k = st.zk;
+  st.zoom = zin
+    ? st.zFrom + (st.zPeak - st.zFrom) * easeOut(k)
+    : 1 + (st.zFrom - 1) * (1 - k * k * (3 - 2 * k));
+  return st.zoom;
+}
+
 export function createRig(camera) {
   const rest = createPose();
   const fit = { dist: 1800, look: -30, rect: { x: 0, y: 0, w: 0, h: 0, scale: 1 } };
@@ -20,7 +45,7 @@ export function createRig(camera) {
     lean: 0, roll: 0, dx: 0, dy: 0,
     introT: -1, intro: 1,
     shakeT: -1e9, shakeX: 0, shakeY: 0, seed: 1,
-    zoom: 1, zx: 0, zy: 0,
+    zoom: 1, zx: 0, zy: 0, zk: 1, zFrom: 1, zPeak: 1, zIn: false,
     reduceMotion: false,
     W: 1, H: 1,
   };
@@ -101,7 +126,7 @@ export function createRig(camera) {
       // (a dolly toward the focus that keeps the focus where it is on screen: everything scales
       // around the ball)
       const zt = rm ? 1 : Math.max(1, fx.zoom || 1);
-      st.zoom += (zt - st.zoom) * Math.min(1, dt * 8);
+      stepBeatZoom(st, zt, dt);
       if (zt > 1) {
         st.zx = fx.zoomX - FIELD.W / 2 - fit.centreX;
         st.zy = FIELD.H / 2 - fx.zoomY;

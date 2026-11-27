@@ -24,7 +24,7 @@ import * as THREE from 'three';
 import { FIELD, RING } from '../core/constants.js';
 import { EV, PHASE_CODE } from '../core/events.js';
 import { createReader, resetReader, next } from '../core/bus.js';
-import { LOOK } from './look.js';
+import { LOOK, clearBandGain, clearPassAge } from './look.js';
 import { PAL, createMaterials, syncPaletteUniforms, unifyStandardMaterials } from './materials.js';
 import { makeEnvironment, createKiln } from './kiln.js';
 import { createFire } from './fire.js';
@@ -187,6 +187,8 @@ export async function createRenderer(host, opts = {}) {
     // GPU time of the draw where the browser has a GPU timer (-1 without), its median, and the
     // quality ladder's step (pace.js STEP_NAMES)
     gpuMs: -1, gpuP50: -1, gpuTimer: false, step: 0, stepName: STEP_NAMES[0],
+    // true once the optional art kit has finished (or failed) and its warm-up has run
+    kitReady: false,
     preparation: { capability: '', submissionMs: 0, completionMs: 0, reflectionMs: 0, preflightMs: 0, programs: 0, preparedPrograms: 0 },
     worst: { ms: 0, updateMs: 0, renderMs: 0, t: 0, programs: 0 },
     resetHist() { this.hist.fill(0); this.maxMs = 0; this.frames = 0; this.worst.ms = 0; },
@@ -204,6 +206,7 @@ export async function createRenderer(host, opts = {}) {
     post.setMsaaOff(ladder.step >= 1);
     kiln.setLite(q.lite, ladder.step >= 2);
     fire.setLite(q.lite);
+    fx.setLite(q.lite);
     fire.setReducedMotion(q.reduceMotion);
     headroom.setQuality(q.lite, q.reduceMotion);
     post.setBloom(!q.lite);
@@ -269,6 +272,7 @@ export async function createRenderer(host, opts = {}) {
           bricks.hit(r.id, t);
           break;
         case EV.BRICK_BROKEN:
+          fx.aim(r.id, r.c | 0); // C19: the debris follows the ball that broke it
           bricks.broken(r.id, r.x, r.y, r.a | 0, t);
           break;
         case EV.BRICK_BURNT:
@@ -289,12 +293,25 @@ export async function createRenderer(host, opts = {}) {
           fire.flare(LOOK.FLARE_PERFECT);
           actors.perfect(t);
           break;
+        case EV.SERVE:
+          actors.serve(r.id, t); // C18: the ball forms on the paddle
+          fx.serve(r.x - HW, HH - r.y);
+          break;
         case EV.BALL_LOST:
-          fire.flare(LOOK.FLARE_LOST, 0, true);
+          // C10: one of several balls gone is a small flare; the last one (OUT_OF_BALLS) chokes the fire
+          fire.flare(LOOK.FLARE_PADDLE);
           rig.shake(t);
+          // C18: sparks rise from the sill the ball fell past (bottom mode) or from the edge it crossed
+          if (world.phase !== 'cleared') fx.lost(r.x - HW, world.level.mode === 'bottom' ? kiln.lipY + 12 : HH - r.y, r.id);
+          break;
+        case EV.OUT_OF_BALLS:
+          fire.lost();
+          break;
+        case EV.COMBO_STEP:
+          fire.stoke();
           break;
         case EV.WALL_HIT:
-          if (!kiln.wallHit(r.a | 0, r.x, r.y, t)) fx.burst(r.x - HW, HH - r.y, 4, 3, 1, 110, 4);
+          if (!kiln.wallHit(r.a | 0, r.x, r.y, t)) fx.wall(r.x - HW, HH - r.y, r.a | 0, r.id); // C22
           break;
         case EV.PHASE:
           if ((r.a | 0) === PHASE_CODE.cleared) fireWall();
@@ -357,10 +374,15 @@ export async function createRenderer(host, opts = {}) {
 
   function fireWall() {
     if (bricks.clearing) return;
+    // C13: one heat front from the fire to the crown (bricks, smoked plate, walls, lip), then the
+    // headroom art as it arrives; the fire releases it with a short flare and 40 sparks
     bricks.fireWall(t);
-    headroom.clear(t + LOOK.CLEAR_SWEEP_S * 0.6);
-    fire.flare(1.0, LOOK.CLEAR_HOLD_S, true);
+    kiln.fireWall(t);
+    headroom.clear(t + clearPassAge(kiln.clearTopY));
+    fire.flare(LOOK.CLEAR_FLARE, LOOK.CLEAR_FLARE_HOLD_S, true);
     clearHold = LOOK.CLEAR_HOLD_S;
+    const n = (q.lite ? LOOK.CLEAR_SPARKS_LITE : LOOK.CLEAR_SPARKS) / 4;
+    for (let i = 0; i < 4; i++) fx.burst((i - 1.5) * 170, kiln.lipY + 16, -12, n, 0.9, 150, 5, 1.3);
   }
 
   function onRuptureEnd(rp) {
@@ -370,8 +392,7 @@ export async function createRenderer(host, opts = {}) {
       return;
     }
     const rotated = world && world.level.mode === 'left';
-    fx.breakAt(rp.x - HW, HH - rp.y, rp.w, rp.h, t, rp.heat, rotated);
-    fx.burst(rp.x - HW, HH - rp.y, 10, 26, 1.2, 240, 8);
+    fx.breakAt(rp.x - HW, HH - rp.y, rp.w, rp.h, t, rp.heat, rotated, rp.brick); // fragments and sparks
     breakBoost = Math.max(breakBoost, 1);
   }
 
@@ -511,9 +532,21 @@ export async function createRenderer(host, opts = {}) {
       onModel: (id, model) => boss.setModel(id, model),
       onPlate: (name, texture) => { backdrop = texture; },
       onHeadroomReady: (ready, decode) => headroomAssets.configure(ready, decode),
-    }).then(() => {
-      if (!disposed) { boss.refreshMaps(); warmUp(); }
-    }).catch((error) => { if (!disposed) console.warn('[kiln] optional art preparation', error); });
+    }).catch((error) => { if (!disposed) console.warn('[kiln] optional art preparation', error); })
+      .then(finishKit);
+  }
+
+  /**
+   * Kit finish, whole or partial: warm every program the arrived art uses (the boss scenes are in
+   * the scene, hidden), then let the boss swap its models in. Nothing new is drawn cold. QA waits
+   * on stats.kitReady so a gate measures the state players are in.
+   */
+  function finishKit() {
+    if (disposed) return;
+    boss.refreshMaps();
+    warmUp();
+    boss.commitModels();
+    stats.kitReady = true;
   }
 
   // ---- per-frame helpers (no allocation) ----
@@ -638,7 +671,7 @@ export async function createRenderer(host, opts = {}) {
       kiln.setMode(w.level.mode, w.field);
       rig.setWorld(w);
       bricks.setWorld(w);
-      actors.setWorld(w);
+      actors.setWorld(w, t);
       pieces.setWorld(w);
       boss.setWorld(w);
       overlays.setWorld(w);
@@ -661,7 +694,12 @@ export async function createRenderer(host, opts = {}) {
       const now = performance.now();
       timing(now);
       const dt = Math.min(0.1, Math.max(0, realDt || 0));
-      t += dt;
+      // C14: during the last-brick beat effects, ruptures and bursts run on the sim's slowed clock;
+      // the fire's shader clock (shaderOrigin moves with the lag) and the camera keep real time
+      const beat = w.phase === 'clearing' && w.timeScale > 0 && w.timeScale < 1 ? w.timeScale : 1;
+      const lag = dt * (1 - beat);
+      t += dt - lag;
+      shaderOrigin -= lag;
       if (w !== world) api.setWorld(w);
       const shaderT = Math.max(0, t - shaderOrigin);
       drain();
@@ -683,10 +721,13 @@ export async function createRenderer(host, opts = {}) {
       legibility(w);
       if (clearHold > 0) clearHold -= dt;
       breakBoost = Math.max(0, breakBoost - dt * 2.5);
-      kiln.update(t, fi, clearHold > 0 ? 2 : 1, breakBoost, shaderT);
+      // C13: the back wall and fire light follow the clear front's own envelope (no held step)
+      const clearAge = kiln.clearAge(t);
+      const clearGlow = clearHold > 0 && clearAge >= 0 ? clearBandGain(clearAge) : 0;
+      kiln.update(t, fi, 1 + LOOK.CLEAR_GLOW * clearGlow, breakBoost, shaderT);
       headroom.frame(w, t, dt, fi, shaderT);
       const fl = kiln.fireLight;
-      const want = LOOK.FIRE_LIGHT_BASE + LOOK.FIRE_LIGHT_GAIN * fi + LOOK.FIRE_LIGHT_BREAK * (breakBoost + (clearHold > 0 ? 1 : 0));
+      const want = LOOK.FIRE_LIGHT_BASE + LOOK.FIRE_LIGHT_GAIN * fi + LOOK.FIRE_LIGHT_BREAK * (breakBoost + clearGlow);
       fl.intensity += (want - fl.intensity) * Math.min(1, dt * 6);
 
       bricks.frame(alpha, t, onRuptureEnd);
@@ -695,7 +736,7 @@ export async function createRenderer(host, opts = {}) {
       boss.frame(w, alpha, t, fi);
       trailFx.frame(w, alpha, shaderT);
       overlays.frame(w, alpha, shaderT, dt);
-      fx.frame(dt, t);
+      fx.frame(dt - lag, t, w);
       rig.update(t, dt, leadX(w), w.fx);
       bloomMask(w, alpha);
 

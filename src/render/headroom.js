@@ -244,7 +244,8 @@ const PLATE_FRAG = withOutput(`
     float s = fract(uTime / 7.0) * 2.2 - 0.6;
     float sweep = exp(-pow((vUv.x + vUv.y * 0.6 - s) * 7.0, 2.0)) * uSweep * uMotion;
     body += body * sweep * 0.9 + vec3(0.6, 0.66, 0.75) * sweep * lum * 0.12;
-    // level clear: the wave climbs from the wall up the painting
+    // level clear (C13): the front continues from the wall up the painting, carried by its structure
+    // mask (hot) so the lit conduits take it, not a flat sheet
     float wave = exp(-pow((vUv.y - (uWallY + uClear * 1.1)) * 6.0, 2.0)) * step(0.001, uClear) * (1.0 - smoothstep(0.85, 1.0, uClear));
     emit += uHeatLo * wave * 0.35 * (0.3 + hot);
     // readability (ART 12a): quiet behind the formation and where the ball travels
@@ -585,7 +586,7 @@ export function createHeadroom(scene) {
       u.uFire.value = st.reduceMotion ? 0.6 : fire;
       const e = world.econ;
       u.uHeat.value = e && e.heatMax ? Math.min(1, e.heat / e.heatMax) : 0;
-      u.uClear.value = st.clearT0 >= 0 ? Math.min(1, (t - st.clearT0) / 1.4) : 0;
+      u.uClear.value = st.clearT0 >= 0 ? Math.max(0, Math.min(1, (t - st.clearT0) / LOOK.CLEAR_HEADROOM_S)) : 0;
       st.boss = Math.max(0, st.boss - dt * 1.2);
       if (world.boss && world.boss.active) {
         if (world.boss.phase !== st.lastPhase) { st.lastPhase = world.boss.phase; st.boss = 1; }

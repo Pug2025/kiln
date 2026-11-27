@@ -196,14 +196,14 @@ test('renderer hooks preserve first-draw kit start and restore active art before
   const calls = [], assets = { configure: (...args) => calls.push(['configure', ...args]) };
   const env = {
     kitStarted: false, disposed: false, M: {}, gl: { capabilities: { getMaxAnisotropy: () => 8 } }, glWatch: { lost: false },
-    actors: { setDropAtlas() {} }, boss: { setModel() {}, refreshMaps() { calls.push(['common']); } }, backdrop: null,
+    actors: { setDropAtlas() {} }, boss: { setModel() {}, refreshMaps() { calls.push(['common']); }, commitModels() { calls.push(['commit']); } }, backdrop: null, stats: {},
     headroomAssets: assets, warmUp() { calls.push(['warm']); },
     loadKit(hooks) { calls.push(['load']); hooks.onHeadroomReady('ready', 'decode'); return Promise.resolve(); },
   };
   const run = new Function('env', `with(env){ ${source.slice(start, end)} return startKit; }`)(env);
   assert.equal(calls.length, 0); run(); run();
   assert.deepEqual(calls, [['load'], ['configure', 'ready', 'decode']]);
-  await flush(); assert.deepEqual(calls.slice(2), [['common'], ['warm']]);
+  await flush(); assert.deepEqual(calls.slice(2), [['common'], ['warm'], ['commit']]); assert.equal(env.stats.kitReady, true);
   const hookStart = source.indexOf('  const glWatch = watchContext('), hookEnd = source.indexOf('\n  });', hookStart) + 6;
   const trace = [], mark = label => () => trace.push(label);
   const hooksEnv = {
